@@ -1,0 +1,11 @@
+{
+  "uuid": "homeassistant-lights@manor7777.github.io",
+  "name": "Home Assistant Lights",
+  "description": "Control Home Assistant lights by area, with presence sensor status, from the top bar.",
+  "shell-version": [
+    "50"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.homeassistant-lights",
+  "version": 1,
+  "url": "https://github.com/manor7777/homeassistant-lights"
+}

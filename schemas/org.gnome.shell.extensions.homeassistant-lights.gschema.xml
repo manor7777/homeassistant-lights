@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.homeassistant-lights" path="/org/gnome/shell/extensions/homeassistant-lights/">
+    <key name="url" type="s"><default>''</default><summary>Home Assistant address (IP, hostname or full URL)</summary></key>
+    <key name="token" type="s"><default>''</default><summary>Long-lived access token</summary></key>
+    <key name="areas" type="s"><default>''</default><summary>Comma separated area names to show (empty = all areas with lights)</summary></key>
+    <key name="exclude" type="s"><default>''</default><summary>Hide lights whose entity id contains any of these comma separated words</summary></key>
+    <key name="pill-exclude" type="s"><default>''</default><summary>Areas that never show in the top bar status pill</summary></key>
+    <key name="columns" type="i"><range min="1" max="3"/><default>2</default><summary>Columns in the popup</summary></key>
+    <key name="poll-seconds" type="i"><range min="2" max="60"/><default>5</default><summary>Refresh interval while the popup is open</summary></key>
+  </schema>
+</schemalist>

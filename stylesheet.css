@@ -1,0 +1,25 @@
+.ha-popup { min-width: 360px; spacing: 10px; padding: 4px 6px; }
+.ha-title { font-weight: bold; font-size: 11pt; }
+.ha-hbtn { border-radius: 99px; padding: 6px; background-color: rgba(255,255,255,0.08); }
+.ha-hbtn:hover, .ha-hbtn:focus { background-color: rgba(255,255,255,0.18); }
+.ha-banner { background-color: rgba(120,85,10,0.55); border-radius: 12px; padding: 10px 12px; spacing: 10px; }
+.ha-banner-icon { color: #ffb300; }
+.ha-banner-text { font-weight: bold; }
+.ha-banner-btn { border-radius: 99px; padding: 4px 12px; background-color: rgba(255,255,255,0.15); }
+.ha-banner-btn:hover { background-color: rgba(255,255,255,0.28); }
+.ha-area-title { font-weight: bold; color: #f0f1f4; padding: 4px 4px 0 4px; spacing: 8px; }
+.ha-row { background-color: rgba(255,255,255,0.08); border-radius: 30px; padding: 8px 10px 8px 8px; spacing: 12px; }
+.ha-icon-btn { background-color: rgba(0,0,0,0.35); border-radius: 99px; width: 40px; height: 40px; }
+.ha-icon-btn:hover { background-color: rgba(0,0,0,0.55); }
+.ha-bulb { color: #a9adb5; }
+.ha-bulb.on { color: #ffc83d; }
+.ha-name { font-weight: bold; color: #ffffff; }
+.ha-sub { font-size: 9pt; color: #e6e8ec; }
+.ha-chip { background-color: rgba(0,0,0,0.35); border-radius: 99px; padding: 5px 10px; spacing: 6px; }
+.ha-chip.active { background-color: #0b6bcb; }
+.ha-chip-label { font-size: 9pt; font-weight: bold; color: #ffffff; }
+.ha-slider { height: 14px; }
+
+.ha-pill { border-radius: 99px; padding: 0 10px; margin: 4px 0 4px 6px; font-weight: bold; color: #ffffff; }
+.ha-pill.presence { background-color: #d32f2f; }
+.ha-pill.clear { background-color: #2e7d32; }
