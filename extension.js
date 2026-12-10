@@ -15,6 +15,10 @@ import Soup from 'gi://Soup?version=3.0';
 import {HAClient, normalizeUrl} from './lib/ha.js';
 
 const MOTION_CLASSES = ['motion', 'occupancy', 'presence'];
+// Settings that change which Home Assistant / which entities we talk to: these need the
+// websocket reconnected and the layout reloaded. Other keys are read live where used.
+const RECONNECT_KEYS = ['url', 'token', 'areas', 'exclude'];
+const SETTINGS_DEBOUNCE_MS = 500;
 
 function relTime(iso) {
     if (!iso) return '';
@@ -193,6 +197,7 @@ class HAIndicator extends PanelMenu.Button {
         this._iconDir = `${ext.path}/icons`;
         this._rows = new Map();
         this._layout = null;
+        this._states = null;      // entity_id -> state, from REST (and the websocket)
         this._signature = '';
         this._busy = false;
         this._destroyed = false;
@@ -213,15 +218,29 @@ class HAIndicator extends PanelMenu.Button {
         this._areaActive = new Map();   // area name -> bool
         this._ws = null;
         this._wsConnecting = false;
+        this._wsCancel = null;
+        this._wsGen = 0;          // bumped by _closeWs; callbacks from older connections are ignored
         this._wsRetry = 0;
         this._pillTimer = 0;
+        this._cfgGen = 0;         // bumped when connection settings change; stale refreshes are discarded
+        this._queuedRefresh = null;
+        this._settingsTimer = 0;
+        this._changedKeys = new Set();
+        this._callRefreshId = 0;
 
         this._buildPopup();
 
-        this._settingsId = this._settings.connect('changed', () => {
-            this._closeWs();
-            this._layout = null;
-            this._refresh();
+        // prefs.js binds entry rows directly, so this fires on every keystroke: debounce it.
+        this._settingsId = this._settings.connect('changed', (_s, key) => {
+            this._changedKeys.add(key);
+            if (this._settingsTimer) GLib.source_remove(this._settingsTimer);
+            this._settingsTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTINGS_DEBOUNCE_MS, () => {
+                this._settingsTimer = 0;
+                const keys = this._changedKeys;
+                this._changedKeys = new Set();
+                this._applySettings(keys);
+                return GLib.SOURCE_REMOVE;
+            });
         });
         this._refresh(true);
         this.menu.connect('open-state-changed', (_m, open) => {
@@ -232,6 +251,18 @@ class HAIndicator extends PanelMenu.Button {
                 this._stopTick();
             }
         });
+    }
+
+    _applySettings(keys) {
+        if (RECONNECT_KEYS.some(k => keys.has(k))) {
+            this._cfgGen++;
+            this._closeWs();
+            this._layout = null;
+            this._refresh(true);
+        } else if (keys.has('columns') && this._states) {
+            this._render(this._states);
+        }
+        // poll-seconds and pill-exclude are read where they are used.
     }
 
     _buildPopup() {
@@ -297,47 +328,65 @@ class HAIndicator extends PanelMenu.Button {
 
     async call(service, data) {
         const url = this._settings.get_string('url'), token = this._settings.get_string('token');
+        let failed = false;
         try {
             await this._client.postService(url, token, 'light', service, data);
-            this._setError(null);
         } catch (e) {
-            this._setError(`${e.message}. Your last change may not have applied.`);
+            failed = e;
         }
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
-            if (!this._destroyed && this.menu.isOpen) this._refresh();
+        if (this._destroyed) return;
+        this._setError(failed ? `${failed.message}. Your last change may not have applied.` : null);
+        if (this._callRefreshId) GLib.source_remove(this._callRefreshId);
+        this._callRefreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
+            this._callRefreshId = 0;
+            if (this.menu.isOpen) this._refresh();
             return GLib.SOURCE_REMOVE;
         });
     }
 
     async _refresh(force = false) {
-        if (this._busy) return;
+        if (this._busy) {
+            // Don't drop it: run one follow-up refresh when the current one finishes.
+            this._queuedRefresh = {force: force || (this._queuedRefresh?.force ?? false)};
+            return;
+        }
         const url = this._settings.get_string('url').trim();
         const token = this._settings.get_string('token').trim();
         if (!url || !token) {
             this._setError('Set your Home Assistant address and access token in settings.', true);
             return;
         }
+        const gen = this._cfgGen;
+        const stale = () => this._destroyed || gen !== this._cfgGen;
         this._busy = true;
         this._refreshBtn.opacity = 120;
         try {
             const list = await this._client.getJson(url, token, '/api/states');
-            if (this._destroyed) return;
-            if (force || !this._layout)
-                this._layout = await this._client.getLayout(url, token);
-            if (this._destroyed) return;
+            if (stale()) return;
+            let layout = this._layout;
+            if (force || !layout)
+                layout = await this._client.getLayout(url, token);
+            if (stale()) return;
+            this._layout = layout;
             const states = new Map(list.map(s => [s.entity_id, s]));
+            this._states = states;
             this._render(states);
             this._setupWatch(states);
             this._setError(null);
             this._connectWs(url, token);
         } catch (e) {
-            if (!this._destroyed) {
+            if (!stale()) {
                 this._layout = null;
                 this._setError(`${e.message}`);
             }
         } finally {
             this._busy = false;
-            if (!this._destroyed) this._refreshBtn.opacity = 255;
+            if (!this._destroyed) {
+                this._refreshBtn.opacity = 255;
+                const q = this._queuedRefresh;
+                this._queuedRefresh = null;
+                if (q) this._refresh(q.force);
+            }
         }
     }
 
@@ -477,7 +526,10 @@ class HAIndicator extends PanelMenu.Button {
     }
 
     _closeWs() {
+        this._wsGen++;
         if (this._wsRetry) { GLib.source_remove(this._wsRetry); this._wsRetry = 0; }
+        this._wsCancel?.cancel();
+        this._wsCancel = null;
         if (this._ws) {
             const ws = this._ws;
             this._ws = null;
@@ -495,23 +547,26 @@ class HAIndicator extends PanelMenu.Button {
         } catch (e) { msg = null; }
         if (!msg) { this._wsConnecting = false; return; }
         if (!this._wsSession) this._wsSession = new Soup.Session();
-        const retry = () => {
-            if (this._destroyed || this._wsRetry) return;
-            this._wsRetry = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
-                this._wsRetry = 0;
-                this._refresh(true);   // reconnects on success, shows the offline banner otherwise
-                return GLib.SOURCE_REMOVE;
-            });
-        };
-        this._wsSession.websocket_connect_async(msg, null, [], GLib.PRIORITY_DEFAULT, null, (sess, res) => {
+        // A connection belongs to the generation it was started in. _closeWs bumps the
+        // generation and cancels the attempt, so one that still lands afterwards (with an
+        // old URL or token) is closed instead of living next to the new one.
+        const gen = this._wsGen;
+        const cancel = new Gio.Cancellable();
+        this._wsCancel = cancel;
+        this._wsSession.websocket_connect_async(msg, null, [], GLib.PRIORITY_DEFAULT, cancel, (sess, res) => {
+            let conn = null;
+            try { conn = sess.websocket_connect_finish(res); } catch (e) { conn = null; }
+            if (gen !== this._wsGen || this._destroyed) {
+                try { conn?.close(Soup.WebsocketCloseCode.NORMAL, null); } catch (e) { /* ignore */ }
+                return;
+            }
             this._wsConnecting = false;
-            let conn;
-            try { conn = sess.websocket_connect_finish(res); } catch (e) { retry(); return; }
-            if (this._destroyed) { conn.close(Soup.WebsocketCloseCode.NORMAL, null); return; }
+            this._wsCancel = null;
+            if (!conn) { this._scheduleWsRetry(); return; }
             this._ws = conn;
             conn.set_keepalive_interval(30);
             conn.connect('message', (c, type, bytes) => {
-                if (type !== Soup.WebsocketDataType.TEXT) return;
+                if (this._ws !== conn || type !== Soup.WebsocketDataType.TEXT) return;
                 let m;
                 try { m = JSON.parse(new TextDecoder().decode(bytes.get_data())); } catch (e) { return; }
                 if (m.type === 'auth_required') {
@@ -523,10 +578,21 @@ class HAIndicator extends PanelMenu.Button {
                 }
             });
             conn.connect('closed', () => {
-                if (this._ws === conn) this._ws = null;
-                retry();
+                // Closed on purpose by _closeWs (or superseded): don't reconnect.
+                if (gen !== this._wsGen || this._ws !== conn) return;
+                this._ws = null;
+                this._scheduleWsRetry();
             });
             conn.connect('error', () => {});
+        });
+    }
+
+    _scheduleWsRetry() {
+        if (this._destroyed || this._wsRetry) return;
+        this._wsRetry = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+            this._wsRetry = 0;
+            this._refresh(true);   // reconnects on success, shows the offline banner otherwise
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -550,7 +616,10 @@ class HAIndicator extends PanelMenu.Button {
         this._destroyed = true;
         this._stopTick();
         this._closeWs();
-        if (this._pillTimer) GLib.source_remove(this._pillTimer);
+        for (const key of ['_pillTimer', '_settingsTimer', '_callRefreshId']) {
+            if (this[key]) GLib.source_remove(this[key]);
+            this[key] = 0;
+        }
         this._wsSession?.abort();
         this._settings.disconnect(this._settingsId);
         for (const r of this._rows.values()) r.destroy();
