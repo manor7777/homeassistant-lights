@@ -65,7 +65,8 @@ export default class Prefs extends ExtensionPreferences {
         settings.bind('columns', cols, 'value', 0);
         view.add(cols);
         const poll = new Adw.SpinRow({
-            title: 'Refresh interval (seconds, while open)',
+            title: 'Fallback refresh interval (seconds, while open)',
+            subtitle: 'Only used when live updates are unavailable',
             adjustment: new Gtk.Adjustment({lower: 2, upper: 60, step_increment: 1, value: settings.get_int('poll-seconds')}),
         });
         settings.bind('poll-seconds', poll, 'value', 0);

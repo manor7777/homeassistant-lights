@@ -20,11 +20,19 @@ const MOTION_CLASSES = ['motion', 'occupancy', 'presence'];
 const RECONNECT_KEYS = ['url', 'token', 'areas', 'exclude'];
 const SETTINGS_DEBOUNCE_MS = 500;
 
-function relTime(iso) {
-    if (!iso) return '';
-    const dt = GLib.DateTime.new_from_iso8601(iso, null);
-    if (!dt) return '';
-    const s = Math.max(0, Math.floor(GLib.DateTime.new_now_utc().to_unix() - dt.to_unix()));
+// Timestamps come as ISO strings from REST and as unix seconds (float) from the websocket.
+function toUnix(v) {
+    if (typeof v === 'number') return v;
+    if (!v) return null;
+    const dt = GLib.DateTime.new_from_iso8601(v, null);
+    if (!dt) return null;
+    return dt.to_unix_usec ? dt.to_unix_usec() / 1e6 : dt.to_unix();
+}
+
+function relTime(v) {
+    const t = toUnix(v);
+    if (t === null) return '';
+    const s = Math.max(0, Math.floor(GLib.DateTime.new_now_utc().to_unix() - t));
     const f = (n, u) => `${n} ${u}${n === 1 ? '' : 's'} ago`;
     if (s < 60) return f(s, 'second');
     if (s < 3600) return f(Math.floor(s / 60), 'minute');
@@ -47,6 +55,9 @@ class LightRow {
         this._sensorChanged = null;
         this._hasSlider = false;
         this._iconDir = iconDir;
+        this._reapplyId = 0;
+        this._lastState = null;
+        this._lastSensors = [];
 
         this.actor = new St.BoxLayout({style_class: 'ha-row', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
 
@@ -139,7 +150,22 @@ class LightRow {
         if (on) this._bulb.add_style_class_name('on'); else this._bulb.remove_style_class_name('on');
     }
 
+    // While the user is interacting (or just did), live updates must not fight the
+    // optimistic UI. Remember the latest state and apply it once the hold expires,
+    // otherwise a final update that arrived during the hold would never be shown.
+    _reapplyLater() {
+        if (this._reapplyId) return;
+        const wait = Math.max(250, Math.ceil(this._holdUntil - nowMs()));
+        this._reapplyId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, wait, () => {
+            this._reapplyId = 0;
+            if (this._lastState) this.update(this._lastState, this._lastSensors);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     update(st, sensors) {
+        this._lastState = st;
+        this._lastSensors = sensors;
         const a = st.attributes ?? {};
         this._name.text = a.friendly_name ?? this.entityId;
         this._lastChanged = st.last_changed;
@@ -160,12 +186,14 @@ class LightRow {
                 this._slider.value = frac;
                 this._silent = false;
             }
+        } else {
+            this._reapplyLater();
         }
         // presence chip
         if (sensors.length) {
             const active = sensors.some(s => s.state === 'on');
-            const latest = sensors.map(s => s.last_changed).filter(Boolean).sort().pop();
-            this._sensorChanged = latest;
+            const times = sensors.map(s => toUnix(s.last_changed)).filter(t => t !== null);
+            this._sensorChanged = times.length ? Math.max(...times) : null;
             this._chip.visible = true;
             if (active) this._chip.add_style_class_name('active'); else this._chip.remove_style_class_name('active');
         } else {
@@ -183,6 +211,8 @@ class LightRow {
     destroy() {
         if (this._timer) GLib.source_remove(this._timer);
         this._timer = 0;
+        if (this._reapplyId) GLib.source_remove(this._reapplyId);
+        this._reapplyId = 0;
         this.actor.destroy();
     }
 }
@@ -221,6 +251,11 @@ class HAIndicator extends PanelMenu.Button {
         this._wsCancel = null;
         this._wsGen = 0;          // bumped by _closeWs; callbacks from older connections are ignored
         this._wsRetry = 0;
+        this._wsAuthed = false;
+        this._wsLive = false;     // subscribed: rows and presence update without polling
+        this._wsMsgId = 0;
+        this._wsSubId = 0;
+        this._wsSubKey = null;
         this._pillTimer = 0;
         this._cfgGen = 0;         // bumped when connection settings change; stale refreshes are discarded
         this._queuedRefresh = null;
@@ -336,6 +371,8 @@ class HAIndicator extends PanelMenu.Button {
         }
         if (this._destroyed) return;
         this._setError(failed ? `${failed.message}. Your last change may not have applied.` : null);
+        // With the websocket subscribed, the new state arrives by itself.
+        if (this._wsLive) return;
         if (this._callRefreshId) GLib.source_remove(this._callRefreshId);
         this._callRefreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
             this._callRefreshId = 0;
@@ -369,11 +406,17 @@ class HAIndicator extends PanelMenu.Button {
             if (stale()) return;
             this._layout = layout;
             const states = new Map(list.map(s => [s.entity_id, s]));
+            // A websocket update may have landed while this request was in flight: keep it.
+            for (const [id, cur] of this._states ?? []) {
+                const fresh = states.get(id);
+                if (fresh && toUnix(cur.last_updated) > toUnix(fresh.last_updated)) states.set(id, cur);
+            }
             this._states = states;
             this._render(states);
             this._setupWatch(states);
             this._setError(null);
-            this._connectWs(url, token);
+            if (this._ws) this._wsSubscribe();
+            else this._connectWs(url, token);
         } catch (e) {
             if (!stale()) {
                 this._layout = null;
@@ -510,19 +553,90 @@ class HAIndicator extends PanelMenu.Button {
         });
     }
 
-    _onStateChanged(ev) {
-        const id = ev.entity_id;
+    _onSensorState(id) {
         const area = this._sensorArea.get(id);
-        if (!area || !ev.new_state) return;
-        const st = ev.new_state.state;
-        if (st !== 'on' && st !== 'off') return;
+        const st = this._states?.get(id)?.state;
+        if (!area || (st !== 'on' && st !== 'off')) return;
         this._sensorOn.set(id, st === 'on');
         const active = [...this._sensorArea].some(([sid, a]) => a === area && this._sensorOn.get(sid));
         if (this._areaActive.get(area) === active) return;
         this._areaActive.set(area, active);
         if (this._csv('pill-exclude').includes(area.toLowerCase())) return;
         this._showPill(`${area} ${active ? 'Presence' : 'Clear'}`, active ? 'presence' : 'clear');
-        if (this.menu.isOpen) this._refresh();
+    }
+
+    // Lights and presence sensors shown in the popup: the only entities we subscribe to.
+    _watchIds() {
+        if (!this._states) return [];
+        const ids = new Set();
+        for (const area of this._model(this._states)) {
+            for (const id of area.lights) ids.add(id);
+            for (const id of area.sensors) ids.add(id);
+        }
+        return [...ids].sort();
+    }
+
+    // (Re)subscribe to compressed state updates for the current model (HA 2022.4+).
+    _wsSubscribe() {
+        const conn = this._ws;
+        if (!conn || !this._wsAuthed) return;
+        const ids = this._watchIds();
+        const key = ids.join(',');
+        if (key === this._wsSubKey) return;
+        try {
+            if (this._wsSubId) {
+                conn.send_text(JSON.stringify({id: ++this._wsMsgId, type: 'unsubscribe_events',
+                    subscription: this._wsSubId}));
+            }
+            this._wsSubKey = key;
+            this._wsSubId = 0;
+            // No entity_ids would mean "every entity": don't subscribe to nothing.
+            this._wsLive = !ids.length;
+            if (!ids.length) return;
+            this._wsSubId = ++this._wsMsgId;
+            conn.send_text(JSON.stringify({id: this._wsSubId, type: 'subscribe_entities', entity_ids: ids}));
+        } catch (e) {
+            this._wsLive = false;
+        }
+    }
+
+    // Apply a subscribe_entities event: a = full states, c = diffs, r = removed entities.
+    _onEntities(ev) {
+        if (!this._states) return;
+        const changed = new Set();
+        for (const [id, c] of Object.entries(ev.a ?? {})) {
+            this._states.set(id, {
+                entity_id: id, state: c.s, attributes: c.a ?? {},
+                last_changed: c.lc, last_updated: c.lu ?? c.lc,
+            });
+            changed.add(id);
+        }
+        for (const [id, d] of Object.entries(ev.c ?? {})) {
+            const old = this._states.get(id);
+            if (!old) continue;
+            const add = d['+'] ?? {};
+            const st = {...old, attributes: {...old.attributes, ...(add.a ?? {})}};
+            for (const k of d['-']?.a ?? []) delete st.attributes[k];
+            if ('s' in add) st.state = add.s;
+            if ('lc' in add) {
+                st.last_changed = add.lc;
+                st.last_updated = add.lc;
+            } else if ('lu' in add) {
+                st.last_updated = add.lu;
+            }
+            this._states.set(id, st);
+            changed.add(id);
+        }
+        const removed = ev.r ?? [];
+        for (const id of removed) this._states.delete(id);
+        if (!changed.size && !removed.length) return;
+
+        for (const id of changed) this._onSensorState(id);
+        this._render(this._states);   // rows only re-apply state; LightRow respects its hold
+        if (removed.length) {
+            this._setupWatch(this._states);
+            this._wsSubscribe();
+        }
     }
 
     _closeWs() {
@@ -530,12 +644,21 @@ class HAIndicator extends PanelMenu.Button {
         if (this._wsRetry) { GLib.source_remove(this._wsRetry); this._wsRetry = 0; }
         this._wsCancel?.cancel();
         this._wsCancel = null;
+        this._resetWsState();
         if (this._ws) {
             const ws = this._ws;
             this._ws = null;
             try { ws.close(Soup.WebsocketCloseCode.NORMAL, null); } catch (e) { /* ignore */ }
         }
         this._wsConnecting = false;
+    }
+
+    _resetWsState() {
+        this._wsAuthed = false;
+        this._wsLive = false;
+        this._wsMsgId = 0;
+        this._wsSubId = 0;
+        this._wsSubKey = null;
     }
 
     _connectWs(url, token) {
@@ -572,15 +695,20 @@ class HAIndicator extends PanelMenu.Button {
                 if (m.type === 'auth_required') {
                     c.send_text(JSON.stringify({type: 'auth', access_token: token}));
                 } else if (m.type === 'auth_ok') {
-                    c.send_text(JSON.stringify({id: 1, type: 'subscribe_events', event_type: 'state_changed'}));
-                } else if (m.type === 'event' && m.event?.data) {
-                    this._onStateChanged(m.event.data);
+                    this._resetWsState();
+                    this._wsAuthed = true;
+                    this._wsSubscribe();
+                } else if (m.type === 'result' && m.id === this._wsSubId && this._wsSubId) {
+                    this._wsLive = !!m.success;   // fails on HA older than 2022.4: polling stays on
+                } else if (m.type === 'event' && m.id === this._wsSubId && this._wsSubId && m.event) {
+                    this._onEntities(m.event);
                 }
             });
             conn.connect('closed', () => {
                 // Closed on purpose by _closeWs (or superseded): don't reconnect.
                 if (gen !== this._wsGen || this._ws !== conn) return;
                 this._ws = null;
+                this._resetWsState();
                 this._scheduleWsRetry();
             });
             conn.connect('error', () => {});
@@ -602,7 +730,9 @@ class HAIndicator extends PanelMenu.Button {
         this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
             this._ticks++;
             for (const r of this._rows.values()) r.tick();
-            if (this._ticks % this._settings.get_int('poll-seconds') === 0) this._refresh();
+            // Fallback only: while the websocket is subscribed, updates are pushed to us.
+            if (!this._wsLive && this._ticks % this._settings.get_int('poll-seconds') === 0)
+                this._refresh();
             return GLib.SOURCE_CONTINUE;
         });
     }

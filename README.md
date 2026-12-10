@@ -6,12 +6,12 @@
 - Click a light to toggle it; dimmable lights get a brightness slider.
 - Motion, occupancy and presence sensors show next to their area, with how long ago they last changed.
 - A small status pill in the top bar briefly announces presence changes in an area (*Kitchen Presence* / *Kitchen Clear*) as they happen.
-- Updates live over Home Assistant's WebSocket API, so changes made elsewhere show up straight away.
+- Updates live over Home Assistant's WebSocket API, so changes made elsewhere show up straight away. Only the lights and presence sensors shown in the popup are subscribed to, not every entity in the house.
 
 ## Requirements
 
 - GNOME Shell 50
-- A Home Assistant instance reachable from your computer, and a long-lived access token
+- A Home Assistant instance (2022.4 or newer for live updates; older versions fall back to polling while the popup is open) reachable from your computer, and a long-lived access token
 
 ## Install
 
@@ -37,9 +37,9 @@ Open the extension's settings (`gnome-extensions prefs homeassistant-lights@mano
 | **Hide lights whose entity id contains** | Comma separated words, e.g. `nightlight,dnd`. |
 | **Never show top bar status for these areas** | Areas whose presence changes should not pop up in the status pill. |
 | **Columns** | 1–3 columns in the popup. |
-| **Refresh interval** | How often to refresh while the popup is open. |
+| **Fallback refresh interval** | How often to poll while the popup is open, used only when the live WebSocket connection is down. |
 
-The token is stored in your user dconf settings, like any other GNOME setting.
+Changes apply half a second after you stop typing. The token is stored in your user dconf settings, like any other GNOME setting.
 
 ## License
 
