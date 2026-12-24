@@ -3,6 +3,7 @@
 **Control your [Home Assistant](https://www.home-assistant.io/) lights by area from the GNOME top bar, with presence sensor status.**
 
 - A bulb icon in the top bar opens a popup of your lights, grouped by Home Assistant **area**.
+- Lights named by position are listed left then right, and top then bottom.
 - Click a light to toggle it; dimmable lights get a brightness slider.
 - Motion, occupancy and presence sensors show next to their area, with how long ago they last changed.
 - A small status pill in the top bar briefly announces presence changes in an area (*Kitchen Presence* / *Kitchen Clear*) as they happen.

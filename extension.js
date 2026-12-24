@@ -13,6 +13,7 @@ import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import Soup from 'gi://Soup?version=3.0';
 
 import {HAClient, normalizeUrl} from './lib/ha.js';
+import {orderByPosition} from './lib/order.js';
 
 const MOTION_CLASSES = ['motion', 'occupancy', 'presence'];
 
@@ -355,7 +356,9 @@ class HAIndicator extends PanelMenu.Button {
         }
         const out = [];
         for (const a of areas) {
-            const lights = a.lights.filter(id => states.has(id) && !excl.some(x => id.toLowerCase().includes(x)));
+            const lights = orderByPosition(
+                a.lights.filter(id => states.has(id) && !excl.some(x => id.toLowerCase().includes(x))),
+                id => states.get(id).attributes?.friendly_name ?? id);
             if (!lights.length) continue;
             const sensors = a.sensors.filter(id => {
                 const s = states.get(id);
